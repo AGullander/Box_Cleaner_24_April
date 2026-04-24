@@ -1,0 +1,427 @@
+// =========================
+// PINOUT
+// =========================
+
+// ===== AKTUATOR 1 Steering =====
+const int PWM1 = 9;
+const int DIR1 = 8;
+const int RX1  = 2;
+
+// ===== AKTUATOR 2 Pendling =====
+const int PWM2 = 6;
+const int DIR2 = 5;
+const int RX2  = 4;
+
+// ===== MD13S 3 / FLYSKY KANAL Up & Down frame =====
+const int PWM3 = 11;
+const int DIR3 = 7;
+const int RX3  = 12;
+
+// ===== DRIVE / HALL-THROTTLE =====
+const int DRIVE_RX  = 3;
+const int DRIVE_OUT = 10;
+
+// ===== SEKVENSSWITCH (Flysky) =====
+const int SEQ_RX = A0;
+
+// ===== RELÄ LAMPOR =====
+const int RELAY1 = A1;
+const int RELAY2 = A2;
+
+// =========================
+// DRIVE / RC-SETTINGS
+// =========================
+const int RC_VALID_MIN = 900;
+const int RC_VALID_MAX = 2100;
+
+// Hela spektrat används, men med dead zone längst ner
+const int RC_THROTTLE_MIN   = 1000;
+const int RC_THROTTLE_START = 1100;
+const int RC_THROTTLE_MAX   = 2000;
+
+// =========================
+// THROTTLE PWM MOT CONTROLLER
+// =========================
+const int THROTTLE_IDLE_PWM = 48;
+const int THROTTLE_MAX_PWM  = 199;
+
+// =========================
+// DRIVE - FILTRERING / RAMP
+// =========================
+int currentDrivePWM = THROTTLE_IDLE_PWM;
+int targetDrivePWM  = THROTTLE_IDLE_PWM;
+
+// Filter på inkommande RC-puls
+float filteredDrivePulse = 1000.0f;
+const float DRIVE_FILTER_ALPHA = 0.18f;
+
+// Filter på normaliserad throttle (0.0 - 1.0)
+float filteredThrottleNorm = 0.0f;
+const float THROTTLE_NORM_ALPHA = 0.20f;
+
+// Expo:
+const float THROTTLE_EXPO = 0.20f;
+
+// Ramp
+unsigned long lastDriveUpdateMs = 0;
+const float RAMP_UP_PER_SEC   = 220.0f;
+const float RAMP_DOWN_PER_SEC = 320.0f;
+
+// Läs/logikintervall
+unsigned long lastDriveReadMs = 0;
+const unsigned long DRIVE_READ_INTERVAL_MS = 10;
+
+// =========================
+// SEKVENSAUTOMATIK AKTUATOR 2
+// =========================
+bool seqActive = false;
+bool seqSwitchPrev = false;
+bool seqDirectionExtend = false;
+bool seqFirstStep = true;
+bool seqPause = false;
+unsigned long seqStepStartMs = 0;
+
+const unsigned long SEQ_FIRST_TIME_MS = 1100;
+const unsigned long SEQ_NEXT_TIME_MS  = 2200;
+const unsigned long SEQ_PAUSE_MS      = 100;
+
+// =========================
+// INTERRUPT-VARIABLER FÖR DRIVE
+// =========================
+volatile unsigned long driveRiseMicros = 0;
+volatile unsigned int  drivePulseWidth = 1000;
+volatile bool driveSignalValid = false;
+volatile unsigned long driveLastPulseMicros = 0;
+
+// =========================
+// INTERRUPT FÖR DRIVE
+// =========================
+void driveInterrupt() {
+  if (digitalRead(DRIVE_RX) == HIGH) {
+    driveRiseMicros = micros();
+  } else {
+    unsigned long width = micros() - driveRiseMicros;
+
+    if (width >= 800 && width <= 2200) {
+      drivePulseWidth = (unsigned int)width;
+      driveSignalValid = true;
+      driveLastPulseMicros = micros();
+    }
+  }
+}
+
+// =========================
+// SETUP
+// =========================
+void setup() {
+  pinMode(PWM1, OUTPUT);
+  pinMode(DIR1, OUTPUT);
+  pinMode(RX1, INPUT);
+
+  pinMode(PWM2, OUTPUT);
+  pinMode(DIR2, OUTPUT);
+  pinMode(RX2, INPUT);
+
+  pinMode(PWM3, OUTPUT);
+  pinMode(DIR3, OUTPUT);
+  pinMode(RX3, INPUT);
+
+  pinMode(DRIVE_RX, INPUT);
+  pinMode(DRIVE_OUT, OUTPUT);
+
+  pinMode(SEQ_RX, INPUT);
+
+  pinMode(RELAY1, OUTPUT);
+  pinMode(RELAY2, OUTPUT);
+
+  analogWrite(PWM1, 0);
+  analogWrite(PWM2, 0);
+  analogWrite(PWM3, 0);
+  analogWrite(DRIVE_OUT, THROTTLE_IDLE_PWM);
+
+  // Relä av vid start (active LOW-modul)
+  digitalWrite(RELAY1, HIGH);
+  digitalWrite(RELAY2, HIGH);
+
+  digitalWrite(DIR1, LOW);
+  digitalWrite(DIR2, LOW);
+  digitalWrite(DIR3, LOW);
+
+  attachInterrupt(digitalPinToInterrupt(DRIVE_RX), driveInterrupt, CHANGE);
+
+  Serial.begin(115200);
+}
+
+// =========================
+// AKTUATOR 1
+// =========================
+void stop1() {
+  analogWrite(PWM1, 0);
+}
+
+void extend1() {
+  digitalWrite(DIR1, HIGH);
+  analogWrite(PWM1, 255);
+}
+
+void retract1() {
+  digitalWrite(DIR1, LOW);
+  analogWrite(PWM1, 255);
+}
+
+// =========================
+// AKTUATOR 2
+// =========================
+void stop2() {
+  analogWrite(PWM2, 0);
+}
+
+void extend2() {
+  digitalWrite(DIR2, HIGH);
+  analogWrite(PWM2, 255);
+}
+
+void retract2() {
+  digitalWrite(DIR2, LOW);
+  analogWrite(PWM2, 255);
+}
+
+// =========================
+// MD13S 3 / KANAL
+// =========================
+void stop3() {
+  analogWrite(PWM3, 0);
+}
+
+void forward3() {
+  digitalWrite(DIR3, HIGH);
+  analogWrite(PWM3, 255);
+}
+
+void reverse3() {
+  digitalWrite(DIR3, LOW);
+  analogWrite(PWM3, 255);
+}
+
+// =========================
+// DRIVE - HJÄLPFUNKTIONER
+// =========================
+float applyExpo(float x, float expo) {
+  x = constrain(x, 0.0f, 1.0f);
+  float curved = (1.0f - expo) * x + expo * x * x * x;
+  return constrain(curved, 0.0f, 1.0f);
+}
+
+int throttleFromPulse(int drivePulse) {
+  if (drivePulse <= RC_THROTTLE_START) {
+    filteredThrottleNorm = 0.0f;
+    return THROTTLE_IDLE_PWM;
+  }
+
+  drivePulse = constrain(drivePulse, RC_THROTTLE_START, RC_THROTTLE_MAX);
+
+  float x = (float)(drivePulse - RC_THROTTLE_START) /
+            (float)(RC_THROTTLE_MAX - RC_THROTTLE_START);
+
+  x = constrain(x, 0.0f, 1.0f);
+
+  filteredThrottleNorm += THROTTLE_NORM_ALPHA * (x - filteredThrottleNorm);
+
+  float y = applyExpo(filteredThrottleNorm, THROTTLE_EXPO);
+
+  int pwm = THROTTLE_IDLE_PWM +
+            (int)((THROTTLE_MAX_PWM - THROTTLE_IDLE_PWM) * y);
+
+  return constrain(pwm, THROTTLE_IDLE_PWM, THROTTLE_MAX_PWM);
+}
+
+// =========================
+// DRIVE
+// =========================
+void updateDriveOutputTimed() {
+  unsigned long now = millis();
+
+  if (lastDriveUpdateMs == 0) {
+    lastDriveUpdateMs = now;
+    analogWrite(DRIVE_OUT, currentDrivePWM);
+    return;
+  }
+
+  float dt = (now - lastDriveUpdateMs) / 1000.0f;
+  lastDriveUpdateMs = now;
+
+  if (dt < 0.0f) dt = 0.0f;
+  if (dt > 0.05f) dt = 0.05f;
+
+  int upStep   = max(1, (int)(RAMP_UP_PER_SEC * dt));
+  int downStep = max(1, (int)(RAMP_DOWN_PER_SEC * dt));
+
+  if (currentDrivePWM < targetDrivePWM) {
+    currentDrivePWM += upStep;
+    if (currentDrivePWM > targetDrivePWM) {
+      currentDrivePWM = targetDrivePWM;
+    }
+  } else if (currentDrivePWM > targetDrivePWM) {
+    currentDrivePWM -= downStep;
+    if (currentDrivePWM < targetDrivePWM) {
+      currentDrivePWM = targetDrivePWM;
+    }
+  }
+
+  currentDrivePWM = constrain(currentDrivePWM, THROTTLE_IDLE_PWM, THROTTLE_MAX_PWM);
+  analogWrite(DRIVE_OUT, currentDrivePWM);
+}
+
+void handleDrive() {
+  unsigned long now = millis();
+
+  if (now - lastDriveReadMs >= DRIVE_READ_INTERVAL_MS) {
+    lastDriveReadMs = now;
+
+    unsigned int rawPulseCopy;
+    bool signalValidCopy;
+    unsigned long lastPulseCopy;
+
+    noInterrupts();
+    rawPulseCopy = drivePulseWidth;
+    signalValidCopy = driveSignalValid;
+    lastPulseCopy = driveLastPulseMicros;
+    interrupts();
+
+    if (!signalValidCopy || (micros() - lastPulseCopy > 50000UL)) {
+      filteredThrottleNorm = 0.0f;
+      targetDrivePWM = THROTTLE_IDLE_PWM;
+    } else if (rawPulseCopy >= RC_VALID_MIN && rawPulseCopy <= RC_VALID_MAX) {
+      filteredDrivePulse += DRIVE_FILTER_ALPHA * ((float)rawPulseCopy - filteredDrivePulse);
+      int drivePulse = (int)filteredDrivePulse;
+      targetDrivePWM = throttleFromPulse(drivePulse);
+    } else {
+      filteredThrottleNorm = 0.0f;
+      targetDrivePWM = THROTTLE_IDLE_PWM;
+    }
+  }
+
+  updateDriveOutputTimed();
+}
+
+// =========================
+// SEKVENSHANTERING AKTUATOR 2
+// =========================
+void startSequence2() {
+  seqActive = true;
+  seqDirectionExtend = false;
+  seqFirstStep = true;
+  seqPause = false;
+  seqStepStartMs = millis();
+}
+
+void stopSequence2() {
+  seqActive = false;
+  seqPause = false;
+  stop2();
+}
+
+void handleSequence2(bool switchOn) {
+  if (switchOn && !seqSwitchPrev) {
+    startSequence2();
+  }
+
+  if (!switchOn && seqActive) {
+    stopSequence2();
+  }
+
+  seqSwitchPrev = switchOn;
+
+  if (!seqActive) return;
+
+  unsigned long now = millis();
+
+  if (seqPause) {
+    stop2();
+
+    if (now - seqStepStartMs >= SEQ_PAUSE_MS) {
+      seqPause = false;
+      seqStepStartMs = now;
+    }
+    return;
+  }
+
+  unsigned long stepTime = seqFirstStep ? SEQ_FIRST_TIME_MS : SEQ_NEXT_TIME_MS;
+
+  if (seqDirectionExtend) {
+    extend2();
+  } else {
+    retract2();
+  }
+
+  if (now - seqStepStartMs >= stepTime) {
+    seqDirectionExtend = !seqDirectionExtend;
+    seqFirstStep = false;
+    seqPause = true;
+    seqStepStartMs = now;
+  }
+}
+
+// =========================
+// LOOP
+// =========================
+void loop() {
+  unsigned long p1 = pulseIn(RX1, HIGH, 25000);
+
+  if (p1 < 1200 || p1 > 2100) {
+    stop1();
+  } else if (p1 > 1600) {
+    extend1();
+  } else if (p1 < 1400) {
+    retract1();
+  } else {
+    stop1();
+  }
+
+  // ===== Flysky switch på A0 =====
+  unsigned long pSeq = pulseIn(SEQ_RX, HIGH, 25000);
+
+  // inverterad switchlogik: låg puls = ON
+  bool seqSwitchOn = (pSeq >= 900 && pSeq <= 1400);
+
+  // ===== Lampor via relä 1 + 2 =====
+  if (seqSwitchOn) {
+    digitalWrite(RELAY1, LOW);   // ON (active LOW)
+    digitalWrite(RELAY2, LOW);
+  } else {
+    digitalWrite(RELAY1, HIGH);  // OFF
+    digitalWrite(RELAY2, HIGH);
+  }
+
+  handleSequence2(seqSwitchOn);
+
+  if (!seqActive) {
+    unsigned long p2 = pulseIn(RX2, HIGH, 25000);
+
+    if (p2 < RC_VALID_MIN || p2 > RC_VALID_MAX) {
+      stop2();
+    } else if (p2 > 1600) {
+      extend2();
+    } else if (p2 < 1400) {
+      retract2();
+    } else {
+      stop2();
+    }
+  }
+
+  unsigned long p3 = pulseIn(RX3, HIGH, 25000);
+
+  if (p3 < 1200 || p3 > 2100) {
+    stop3();
+  } else if (p3 > 1600) {
+    forward3();
+  } else if (p3 < 1400) {
+    reverse3();
+  } else {
+    stop3();
+  }
+
+  handleDrive();
+
+  delay(2);
+}
